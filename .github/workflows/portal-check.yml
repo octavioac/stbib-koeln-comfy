@@ -15,7 +15,8 @@ permissions:
 jobs:
   portal-contract:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Großzügig wegen der Wartezeit nach einem Portal-Ausfall.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -23,20 +24,41 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      # Reine HTTP-Abfragen, kein Browser nötig. Die Retries stehen in playwright.config.ts.
+      # Reine HTTP-Abfragen, kein Browser nötig. Die schnellen Retries stehen in playwright.config.ts.
+      # War das Portal nicht erreichbar (5xx, Netzfehler), wird nach 10 Minuten noch einmal geprüft.
+      # Ergebnis: ok | unreachable (Portal down) | contract (Portal hat sich geändert).
       - name: Portal-Vertrag prüfen
-        run: npx playwright test tests/selectors.spec.ts
+        id: check
+        run: |
+          check() { PLAYWRIGHT_JSON_OUTPUT_NAME="$1" npx playwright test tests/selectors.spec.ts --reporter=list,json; }
+          if check results.json; then echo "result=ok" >> "$GITHUB_OUTPUT"; exit 0; fi
+          kind=$(node scripts/portal-check-kind.mjs results.json)
+          if [ "$kind" = "unreachable" ]; then
+            echo "::warning::Portal nicht erreichbar, neuer Versuch in 10 Minuten"
+            sleep 600
+            if check results-recheck.json; then echo "result=ok" >> "$GITHUB_OUTPUT"; exit 0; fi
+            kind=$(node scripts/portal-check-kind.mjs results-recheck.json)
+          fi
+          echo "result=$kind" >> "$GITHUB_OUTPUT"
+          exit 1
       - name: Issue anlegen, wenn der Check scheitert
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ steps.check.outputs.result }}
         run: |
-          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "Portal-Check in:title" --json number --jq '.[0].number')
+          if [ "$RESULT" = "unreachable" ]; then
+            TITLE="Portal-Check: Katalog nicht erreichbar"
+            BODY="Das Portal hat beim täglichen Check auch nach 10 Minuten noch mit 5xx oder Netzfehlern geantwortet. Am Katalog hat sich vermutlich nichts geändert. Lauf: $RUN_URL"
+          else
+            TITLE="Portal-Check fehlgeschlagen: Katalog hat sich vermutlich geändert"
+            BODY="Der tägliche Portal-Check ist gescheitert. Mindestens eine Klasse, ID oder ein URL-Parameter, von dem die Erweiterung abhängt, hat sich geändert. Lauf: $RUN_URL"
+          fi
+          export TITLE
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number,title --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "Check scheitert weiterhin: $RUN_URL"
           else
-            gh issue create --repo "$GITHUB_REPOSITORY" \
-              --title "Portal-Check fehlgeschlagen: Katalog hat sich vermutlich geändert" \
-              --body "Der tägliche Portal-Check ist gescheitert. Mindestens eine Klasse, ID oder ein URL-Parameter, von dem die Erweiterung abhängt, hat sich geändert oder das Portal war nicht erreichbar. Lauf: $RUN_URL"
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
           fi

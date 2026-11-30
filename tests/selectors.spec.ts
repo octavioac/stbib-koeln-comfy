@@ -1,5 +1,8 @@
 import { test, expect, request as playwrightRequest } from "@playwright/test";
 
+/** Muss mit UNREACHABLE in scripts/portal-check-kind.mjs übereinstimmen (prüft ein Unit-Test). */
+const UNREACHABLE = "Portal nicht erreichbar";
+
 /**
  * Selektor-Gesundheitscheck.
  *
@@ -15,10 +18,23 @@ const SEARCH_URL = `${BASE}/APS_ZONES?fn=Search&q=harry+potter&Style=Portal3&Lan
 const QUICKSEARCH_URL = `${BASE}/APS_ZONES?fn=QuickSearch&Style=Portal3&Lang=GER&ResponseEncoding=utf-8`;
 const ACCOUNT_URL = `${BASE}/APS_ZONES?fn=MyZone&Style=Portal3&Lang=GER&ResponseEncoding=utf-8`;
 
+/**
+ * 5xx und Netzfehler heißen: Das Portal war gerade nicht erreichbar. Das ist
+ * kein Vertragsbruch. Die Meldung beginnt mit UNREACHABLE, damit der Workflow
+ * (scripts/portal-check-kind.mjs) beides auseinanderhalten kann.
+ */
 async function fetchText(url: string): Promise<string> {
   const context = await playwrightRequest.newContext();
   try {
-    const response = await context.get(url, { timeout: 60000 });
+    let response;
+    try {
+      response = await context.get(url, { timeout: 60000 });
+    } catch (error) {
+      throw new Error(`${UNREACHABLE}: ${url} (${(error as Error).message})`);
+    }
+    if (response.status() >= 500) {
+      throw new Error(`${UNREACHABLE}: HTTP ${response.status()} für ${url}`);
+    }
     expect(response.status(), `HTTP-Status für ${url}`).toBe(200);
     return await response.text();
   } finally {

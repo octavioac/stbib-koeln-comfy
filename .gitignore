@@ -5,3 +5,5 @@ playwright/.cache/
 *.zip
 .DS_Store
 .cursor/
+results.json
+results-recheck.json
